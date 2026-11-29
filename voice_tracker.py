@@ -24,8 +24,15 @@ def env_id(name: str) -> int:
 
 
 # ───────────── 설정 ─────────────
-MIN_MINUTES = 60                  # 함께한 시간이 이 분 이상이면 게임 1회 인정
-MIN_MEMBERS = 3                   # 방에 이 인원 이상 있어야 시간을 셈 (본인 포함, 봇 제외)
+# 아래 4개는 DB에서 읽는다 (load_settings).
+# 읽는 시점: 봇 시작, /엘리트설정보기 실행, 월간 정산 직전
+#   SELECT int1, int2, int3, int4 FROM configuration WHERE config_name = 'elitegranting';
+MIN_MINUTES: int | None = None       # int1: 함께한 시간이 이 분 이상이면 게임 1회 인정
+MIN_MEMBERS: int | None = None       # int2: 방에 이 인원 이상 있어야 시간을 셈 (본인 포함, 봇 제외)
+ELITE_REMOVE_MAX: int | None = None  # int3: 이 횟수 이하면 Elite 역할 해제
+ELITE_GRANT_MIN: int | None = None   # int4: 이 횟수 이상이면 Elite 역할 부여
+CONFIG_NAME = "elitegranting"
+
 TICK_SECONDS = 120                 # 중간 정산 주기(초)
 RANKING_SIZE = 50                 # /게임랭킹 에 보여줄 인원
 ROOM_ROLE_PATTERN = re.compile(r"Room-\d+-Member")  # 게임방을 알아보는 역할 이름
@@ -34,10 +41,7 @@ EXCLUDED_CATEGORY_IDS: set[int] = {1508118244727197887, 1509798130760155259, 150
 SUB_MANAGER_ROLE_ID = env_id("SUB_MANAGER_ROLE_ID")
 
 # 월간 정산: 매월 1일, 한국 시간
-MONTHLY_FIRST_RUN = "2026-12"     # 이 달(YYYY-MM)의 1일부터 실행
 MONTHLY_HOUR = 6                  # 실행 시각(시)
-ELITE_REMOVE_MAX = 3              # 이 횟수 이하면 Elite 역할 해제
-ELITE_GRANT_MIN = 8               # 이 횟수 이상이면 Elite 역할 부여
 ELITE_GM_ROLE_ID = env_id("ELITE_GM_ROLE_ID")
 ELITE_PLAYER_ROLE_ID = env_id("ELITE_PLAYER_ROLE_ID")
 NORMAL_GM_ROLE_ID = env_id("NORMAL_GM_ROLE_ID")
@@ -74,6 +78,40 @@ SET games = voice_stats.games + EXCLUDED.games,
 
 log = logging.getLogger("voicebot")
 KST = timezone(timedelta(hours=9))
+
+
+# ───────────── DB 설정 읽기 ─────────────
+async def load_settings(pool: asyncpg.Pool) -> None:
+    """configuration 테이블의 'elitegranting' 행을 읽어 설정값에 넣는다.
+
+    int1 → MIN_MINUTES, int2 → MIN_MEMBERS,
+    int3 → ELITE_REMOVE_MAX, int4 → ELITE_GRANT_MIN
+
+    값이 잘못되면 엉뚱한 기준으로 역할이 해제될 수 있으므로 예외를 던진다.
+    (이때 기존에 적용 중인 값은 바뀌지 않는다)
+    """
+    global MIN_MINUTES, MIN_MEMBERS, ELITE_REMOVE_MAX, ELITE_GRANT_MIN
+
+    rows = await pool.fetch(
+        "SELECT int1, int2, int3, int4 FROM configuration WHERE config_name = $1",
+        CONFIG_NAME,
+    )
+    if len(rows) != 1:
+        raise RuntimeError(
+            f"configuration 테이블에 config_name='{CONFIG_NAME}' 행이 "
+            f"1개 있어야 하는데 {len(rows)}개입니다."
+        )
+    values = tuple(rows[0])
+    if any(value is None for value in values):
+        raise RuntimeError(f"'{CONFIG_NAME}' 설정의 int1~int4 중 비어 있는 값이 있습니다: {values}")
+    minutes, members, remove_max, grant_min = values
+    if minutes < 1 or members < 1 or remove_max < 0 or grant_min <= remove_max:
+        raise RuntimeError(
+            f"'{CONFIG_NAME}' 설정값이 올바르지 않습니다: {values} "
+            "(int1, int2는 1 이상, int3는 0 이상, int4는 int3보다 커야 함)"
+        )
+    MIN_MINUTES, MIN_MEMBERS, ELITE_REMOVE_MAX, ELITE_GRANT_MIN = values
+    log.info("DB 설정 읽음: int1~int4 = %s", values)
 
 
 # ───────────── 디스코드 상태 읽기 ─────────────
@@ -239,8 +277,7 @@ def due_period(now: datetime) -> str | None:
     local = now.astimezone(KST)
     if local.day != 1 or local.hour < MONTHLY_HOUR:
         return None
-    period = f"{local:%Y-%m}"
-    return period if period >= MONTHLY_FIRST_RUN else None
+    return f"{local:%Y-%m}"
 
 
 def monthly_problems(guild) -> list[str]:
@@ -439,10 +476,11 @@ class VoiceTracker(commands.Cog):
         self.lock = asyncio.Lock()  # 정산이 겹치지 않게
         self.online = False         # 연결이 끊긴 동안에는 정산하지 않음
         self.warned: set[int] = set()
-        self.monthly_error: str | None = None  # 같은 오류를 반복해서 알리지 않게
+        self.monthly_error: tuple[str, str] | None = None  # 같은 오류를 반복해서 알리지 않게
 
     async def cog_load(self):
         await self.pool.execute(SCHEMA)
+        await load_settings(self.pool)
 
     async def cog_unload(self):
         self.tick.cancel()
@@ -461,6 +499,12 @@ class VoiceTracker(commands.Cog):
         present, occupied = read_voice_state(guild)
         async with self.pool.acquire() as conn, conn.transaction():
             await apply_snapshot(conn, present, occupied, discord.utils.utcnow())
+
+    async def _reload_settings_locked(self):
+        """self.lock 을 잡은 상태에서 호출한다. DB 설정을 다시 읽어 적용한다."""
+        await self._sync_locked()  # 지금까지의 시간은 기존 기준으로 정산
+        await load_settings(self.pool)
+        await self._sync_locked()  # 새 기준을 바로 반영
 
     async def reset_stats(self):
         async with self.lock:
@@ -507,19 +551,24 @@ class VoiceTracker(commands.Cog):
                 return  # 다음 분에 다시 시도
 
             channel = guild.get_channel(LOG_CHANNEL_ID)
+            try:
+                await self._reload_settings_locked()  # 최신 설정으로 정산
+            except Exception as error:
+                log.exception("월간 정산: DB 설정을 읽지 못함")
+                await self.report_monthly_error(channel, period, f"DB 설정을 읽지 못함 ({error})")
+                return
             problems = monthly_problems(guild)
             if problems:
-                await self.report_monthly_error(channel, ", ".join(problems))
+                await self.report_monthly_error(channel, period, ", ".join(problems))
                 return
 
-            await self._sync_locked()
             rows = await self.pool.fetch(
                 "SELECT * FROM voice_stats ORDER BY games DESC, total_seconds DESC"
             )
             games = {r["user_id"]: r["games"] for r in rows}
             if not any(games.values()):
                 # 집계 고장이나 직전 초기화로 모두가 해제되는 것을 막는다
-                await self.report_monthly_error(channel, "1회 이상 참여한 기록이 하나도 없음")
+                await self.report_monthly_error(channel, period, "1회 이상 참여한 기록이 하나도 없음")
                 return
             removals, grants = monthly_plan(guild, games)
 
@@ -552,10 +601,10 @@ class VoiceTracker(commands.Cog):
         for text in split_lines(lines, 2000):
             await channel.send(text, allowed_mentions=discord.AllowedMentions.none())
 
-    async def report_monthly_error(self, channel, reason: str):
-        if reason == self.monthly_error:
+    async def report_monthly_error(self, channel, period: str, reason: str):
+        if (period, reason) == self.monthly_error:
             return
-        self.monthly_error = reason
+        self.monthly_error = (period, reason)
         log.error("월간 정산을 실행하지 못함: %s", reason)
         if channel is not None:
             try:
@@ -581,7 +630,7 @@ class VoiceTracker(commands.Cog):
             if problems:
                 log.warning("월간 정산 설정 확인 필요: %s", ", ".join(problems))
             else:
-                log.info("월간 정산 설정 정상 (첫 실행 %s-01 %s시)", MONTHLY_FIRST_RUN, MONTHLY_HOUR)
+                log.info("월간 정산 설정 정상 (매월 1일 %s시)", MONTHLY_HOUR)
         log.info(
             "준비 완료 (인정 기준 %s명, %s분, 부관리자 역할 %s)",
             MIN_MEMBERS, MIN_MINUTES, SUB_MANAGER_ROLE_ID or "없음",
@@ -684,6 +733,31 @@ class VoiceTracker(commands.Cog):
             await interaction.followup.send(
                 text, ephemeral=True, allowed_mentions=discord.AllowedMentions.none()
             )
+
+    @app_commands.command(name="엘리트설정보기", description="DB 설정을 다시 읽고 적용 중인 값을 봅니다")
+    @admin_only
+    async def show_settings(self, interaction: discord.Interaction):
+        await interaction.response.defer(ephemeral=True)
+        try:
+            async with self.lock:
+                await self._reload_settings_locked()
+        except Exception as error:
+            log.exception("DB 설정 다시 읽기 실패")
+            header = (
+                f"⚠️ DB 설정을 다시 읽지 못했어요: {error}\n"
+                "아래는 **기존에 적용 중인 값**이에요."
+            )
+        else:
+            header = "DB에서 다시 읽어 적용했어요."
+        await interaction.followup.send(
+            f"{header}\n"
+            "**현재 설정** (`configuration` / `elitegranting`)\n"
+            f"- 게임 1회 인정 시간 (int1): **{MIN_MINUTES}분**\n"
+            f"- 최소 인원 (int2): **{MIN_MEMBERS}명**\n"
+            f"- Elite 해제 기준 (int3): **{ELITE_REMOVE_MAX}회 이하**\n"
+            f"- Elite 부여 기준 (int4): **{ELITE_GRANT_MIN}회 이상**",
+            ephemeral=True,
+        )
 
     @app_commands.command(name="게임상태", description="지금 집계 중인 방과 누적 시간을 봅니다")
     @staff_only
