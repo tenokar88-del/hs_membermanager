@@ -71,7 +71,7 @@ class NicknameRollbackCog(commands.Cog):
 
     async def _save(self, member: discord.Member):
         # 이미 엔터티가 있으면(복구에 실패해 남은 것) 원래 닉네임을 덮어쓰지 않음.
-        # 서버 닉네임이 없는 유저는 빈 문자열로 저장.
+        # 서버 닉네임이 없는 유저는 화면에 보이는 이름(display_name)을 저장.
         await self.pool.execute(
             """
             INSERT INTO nickname_rollback_data (user_id, nickname)
@@ -81,7 +81,7 @@ class NicknameRollbackCog(commands.Cog):
             )
             """,
             member.id,
-            member.nick or "",
+            member.display_name,
         )
 
     async def _restore(self, member: discord.Member) -> bool:
@@ -94,6 +94,8 @@ class NicknameRollbackCog(commands.Cog):
             return False
 
         target = row["nickname"] or None  # None이면 서버 닉네임 제거
+        if target == (member.global_name or member.name):
+            target = None  # 기본 이름과 같으면 서버 닉네임 없이 복구
         if member.nick == target:
             return True  # 바뀐 게 없으면 디스코드 API 호출 안 함
 
