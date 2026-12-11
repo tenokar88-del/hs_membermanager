@@ -6,6 +6,7 @@ import asyncpg
 import discord
 from discord.ext import commands
 
+from nickname_rollback_cog import NicknameRollbackCog
 from voice_tracker import VoiceTracker
 
 
@@ -23,6 +24,7 @@ class VoiceBot(commands.Bot):
     async def setup_hook(self):
         self.pool = await asyncpg.create_pool(self.database_url, min_size=1, max_size=3)
         await self.add_cog(VoiceTracker(self, self.pool, self.guild_id))
+        await self.add_cog(NicknameRollbackCog(self, self.pool, self.guild_id))
         guild = discord.Object(id=self.guild_id)
         self.tree.copy_global_to(guild=guild)
         await self.tree.sync(guild=guild)  # 지정한 서버에만 명령어 등록
