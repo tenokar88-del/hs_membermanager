@@ -378,6 +378,15 @@ def grant_message(guild_name: str, roles: str, count: int) -> str:
     )
 
 
+def prohibition_message(guild_name: str) -> str:
+    # 상대방이 누구인지는 DM에 적지 않는다
+    return (
+        f"안녕하세요, **{guild_name}** 서버에서 알려드려요.\n"
+        "접근금지 처분에 따라 방금 입장하신 음성 채널에서 자동으로 퇴장 처리되었어요.\n"
+        "다른 채널을 이용해 주시고, 궁금한 점은 관리자에게 문의해 주세요."
+    )
+
+
 async def change_roles(guild, plan, *, grant: bool) -> list[str]:
     """역할을 바꾸고 DM을 보낸 뒤, 로그에 남길 줄을 돌려준다."""
     lines = []
@@ -645,12 +654,41 @@ class VoiceTracker(commands.Cog):
     async def on_disconnect(self):
         self.online = False
 
+    # ── 접근금지 ──
+    async def enforce_prohibition(self, member, channel) -> bool:
+        """접근금지 상대가 있는 음성 채널에 들어오면 퇴장시킨다. 퇴장시켰으면 True.
+
+        access_prohibition: user_id(퇴장 대상)가 id_from(피해자)에게 접근금지
+        """
+        try:
+            rows = await self.pool.fetch(
+                "SELECT id_from FROM access_prohibition WHERE user_id = $1", member.id
+            )
+            found = {r["id_from"] for r in rows} & channel.voice_states.keys()
+            # 조회하는 사이에 나가거나 옮겼으면 여기서는 아무것도 하지 않는다
+            if not found or member.voice is None or member.voice.channel != channel:
+                return False
+            await member.move_to(None, reason="접근금지 대상이 있는 채널에 입장")
+        except Exception:
+            log.exception("접근금지 처리 실패: user=%s channel=%s", member.id, channel.id)
+            return False
+        log.info("접근금지 퇴장: user=%s channel=%s 상대=%s", member.id, channel.id, found)
+        try:
+            await member.send(prohibition_message(member.guild.name))
+        except discord.HTTPException:
+            log.warning("접근금지 안내 DM 전송 실패: user=%s", member.id)
+        return True
+
     # ── 음성/채널 이벤트 ──
     @commands.Cog.listener()
     async def on_voice_state_update(self, member, before, after):
         # 마이크 끄기 같은 변화는 무시
-        if member.guild.id == self.guild_id and before.channel != after.channel:
-            await self.safe_sync()
+        if member.guild.id != self.guild_id or before.channel == after.channel:
+            return
+        # 입장·이동한 경우에만 검사. 퇴장시키면 이벤트가 다시 오므로 정산은 그때 한다
+        if after.channel is not None and await self.enforce_prohibition(member, after.channel):
+            return
+        await self.safe_sync()
 
     @commands.Cog.listener()
     async def on_guild_channel_update(self, before, after):
