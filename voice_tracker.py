@@ -811,7 +811,7 @@ class VoiceTracker(commands.Cog):
     @app_commands.command(name="접근금지처분", description="유저1이 유저2에게 접근하지 못하게 합니다")
     @app_commands.rename(offender="유저1", victim="유저2")
     @app_commands.describe(offender="접근하면 안 되는 사람", victim="보호받는 사람")
-    @admin_only
+    @staff_only
     async def prohibit(
         self, interaction: discord.Interaction, offender: discord.User, victim: discord.User
     ):
@@ -847,7 +847,7 @@ class VoiceTracker(commands.Cog):
     @app_commands.command(name="접근금지해제", description="유저1의 유저2에 대한 접근금지를 해제합니다")
     @app_commands.rename(offender="유저1", victim="유저2")
     @app_commands.describe(offender="접근금지를 받은 사람", victim="보호받던 사람")
-    @admin_only
+    @staff_only
     async def unprohibit(
         self, interaction: discord.Interaction, offender: discord.User, victim: discord.User
     ):
