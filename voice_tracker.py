@@ -797,6 +797,61 @@ class VoiceTracker(commands.Cog):
             ephemeral=True,
         )
 
+    @app_commands.command(name="접근금지처분", description="유저1이 유저2에게 접근하지 못하게 합니다")
+    @app_commands.rename(offender="유저1", victim="유저2")
+    @app_commands.describe(offender="접근하면 안 되는 사람", victim="보호받는 사람")
+    @admin_only
+    async def prohibit(
+        self, interaction: discord.Interaction, offender: discord.User, victim: discord.User
+    ):
+        if offender.id == victim.id:
+            await interaction.response.send_message("서로 다른 두 사람을 골라 주세요.", ephemeral=True)
+            return
+        await interaction.response.defer(ephemeral=True)
+        added = await self.pool.fetchval(
+            "INSERT INTO access_prohibition (user_id, id_from, registerby, register_date) "
+            "SELECT $1::bigint, $2::bigint, $3::bigint, (now() AT TIME ZONE 'Asia/Seoul')::date "
+            "WHERE NOT EXISTS ("
+            "  SELECT 1 FROM access_prohibition WHERE user_id = $1 AND id_from = $2) "
+            "RETURNING user_id",
+            offender.id, victim.id, interaction.user.id,
+        )
+        names = (user_label(interaction.guild, offender.id), user_label(interaction.guild, victim.id))
+        if added is None:
+            result = f"이미 등록되어 있어요: {names[0]} → {names[1]}"
+        else:
+            log.warning(
+                "접근금지 등록: user=%s id_from=%s 실행=%s", offender.id, victim.id, interaction.user.id
+            )
+            result = f"접근금지를 등록했어요. {names[0]} 님은 이제 {names[1]} 님에게 접근할 수 없어요."
+        await interaction.followup.send(
+            result, ephemeral=True, allowed_mentions=discord.AllowedMentions.none()
+        )
+
+    @app_commands.command(name="접근금지해제", description="유저1의 유저2에 대한 접근금지를 해제합니다")
+    @app_commands.rename(offender="유저1", victim="유저2")
+    @app_commands.describe(offender="접근금지를 받은 사람", victim="보호받던 사람")
+    @admin_only
+    async def unprohibit(
+        self, interaction: discord.Interaction, offender: discord.User, victim: discord.User
+    ):
+        await interaction.response.defer(ephemeral=True)
+        removed = await self.pool.fetch(
+            "DELETE FROM access_prohibition WHERE user_id = $1 AND id_from = $2 RETURNING user_id",
+            offender.id, victim.id,
+        )
+        names = (user_label(interaction.guild, offender.id), user_label(interaction.guild, victim.id))
+        if not removed:
+            result = f"등록된 접근금지가 없어요: {names[0]} → {names[1]}"
+        else:
+            log.warning(
+                "접근금지 해제: user=%s id_from=%s 실행=%s", offender.id, victim.id, interaction.user.id
+            )
+            result = f"접근금지를 해제했어요: {names[0]} → {names[1]}"
+        await interaction.followup.send(
+            result, ephemeral=True, allowed_mentions=discord.AllowedMentions.none()
+        )
+
     @app_commands.command(name="게임상태", description="지금 집계 중인 방과 누적 시간을 봅니다")
     @staff_only
     async def status(self, interaction: discord.Interaction):
