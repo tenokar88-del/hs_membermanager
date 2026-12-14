@@ -797,6 +797,17 @@ class VoiceTracker(commands.Cog):
             ephemeral=True,
         )
 
+    async def send_prohibition_log(self, guild, text: str):
+        """접근금지 등록·해제를 로그 채널에 남긴다. 실패해도 명령 결과에는 영향이 없다."""
+        channel = guild.get_channel(LOG_CHANNEL_ID)
+        if channel is None:
+            log.warning("LOG_CHANNEL_ID 채널이 없어 접근금지 로그를 남기지 못함")
+            return
+        try:
+            await channel.send(text, allowed_mentions=discord.AllowedMentions.none())
+        except discord.HTTPException:
+            log.exception("접근금지 로그 전송 실패")
+
     @app_commands.command(name="접근금지처분", description="유저1이 유저2에게 접근하지 못하게 합니다")
     @app_commands.rename(offender="유저1", victim="유저2")
     @app_commands.describe(offender="접근하면 안 되는 사람", victim="보호받는 사람")
@@ -824,6 +835,11 @@ class VoiceTracker(commands.Cog):
                 "접근금지 등록: user=%s id_from=%s 실행=%s", offender.id, victim.id, interaction.user.id
             )
             result = f"접근금지를 등록했어요. {names[0]} 님은 이제 {names[1]} 님에게 접근할 수 없어요."
+            await self.send_prohibition_log(
+                interaction.guild,
+                f"🚫 **접근금지 등록**: {names[0]} → {names[1]}\n"
+                f"실행: {user_label(interaction.guild, interaction.user.id)}",
+            )
         await interaction.followup.send(
             result, ephemeral=True, allowed_mentions=discord.AllowedMentions.none()
         )
@@ -848,6 +864,11 @@ class VoiceTracker(commands.Cog):
                 "접근금지 해제: user=%s id_from=%s 실행=%s", offender.id, victim.id, interaction.user.id
             )
             result = f"접근금지를 해제했어요: {names[0]} → {names[1]}"
+            await self.send_prohibition_log(
+                interaction.guild,
+                f"✅ **접근금지 해제**: {names[0]} → {names[1]}\n"
+                f"실행: {user_label(interaction.guild, interaction.user.id)}",
+            )
         await interaction.followup.send(
             result, ephemeral=True, allowed_mentions=discord.AllowedMentions.none()
         )
